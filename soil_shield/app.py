@@ -7,11 +7,19 @@ import dash
 import dash_leaflet as dl
 import h3
 from dash import Input, Output, State, dcc, html, no_update
+from dash_extensions.javascript import assign
 from shapely.geometry import mapping as shapely_mapping
 from shapely.geometry.base import BaseGeometry
 
 from config import MAX_RADIUS_MILES
 from hex_grid import build_grid, hex_to_geojson
+from scoring import (
+    DEFAULT_DEPTH_BAND,
+    heatmap_color,
+    heatmap_text_color,
+    retention_breakdown,
+    viability_breakdown,
+)
 from soil_parser import SoilPolygon
 
 DATA_COLOR = "#88c070"
@@ -20,8 +28,20 @@ WATER_COLOR = "#4a90b8"
 NODATA_COLOR = "#9aa0a6"
 OUTLINE_COLOR = "#222222"
 SELECTED_STROKE = "#ff6b35"
+NO_SCORE_COLOR = "#cccccc"
 
-DEFAULT_ZOOM = 14
+
+HEX_DATA_STYLE_FN = assign(
+    """function(feature){
+        const fc = feature.properties.fillColor;
+        if (fc) {
+            return {color: '#222222', weight: 0.6, fillColor: fc,
+                    fillOpacity: 0.7, opacity: 0.9};
+        }
+        return {color: '#3d6b2e', weight: 1.0, fillColor: '#88c070',
+                fillOpacity: 0.5, opacity: 0.9};
+    }"""
+)
 
 
 def _polygon_payload(p: SoilPolygon) -> dict:
@@ -97,10 +117,11 @@ def _grid_to_geojson(
     polys: dict[str, SoilPolygon],
     category: str,
 ) -> dict:
-    """featurecollection of hexes for one category.
+    """featurecollection of hexes for the water or nodata categories.
 
-    category is 'data', 'water', or 'nodata'. nodata covers urban, rock
-    outcrop, pits, null-property polygons, and hexes with no overlap.
+    'water' = polygons whose name/top component reads as water.
+    'nodata' = everything else without usable soil data (urban, rock,
+    pits, null props, no overlap).
 
     each feature carries an `overlap` property: every polygon intersecting
     the hex (sorted by fraction desc), so the side panel can list
@@ -109,9 +130,7 @@ def _grid_to_geojson(
     features = []
     for h3_id, poly in grid.items():
         is_water = _is_water_polygon(poly)
-        if category == "data":
-            include = poly is not None and poly.has_data
-        elif category == "water":
+        if category == "water":
             include = poly is not None and not poly.has_data and is_water
         else:
             include = poly is None or (not poly.has_data and not is_water)
@@ -142,6 +161,59 @@ def _grid_to_geojson(
                 "category": category,
                 "overlap": overlap_list,
             },
+        })
+    return {"type": "FeatureCollection", "features": features}
+
+
+def _overlap_list_for(
+    h3_id: str,
+    overlaps: dict[str, dict[str, float]],
+    polys: dict[str, SoilPolygon],
+) -> list[dict]:
+    """sorted overlap list for one hex (descending fraction)."""
+    return sorted(
+        (
+            {
+                "mukey": mk,
+                "muname": (polys.get(mk).map_unit_name
+                            if polys.get(mk) else None),
+                "fraction": frac,
+                "has_data": bool(polys.get(mk).has_data)
+                             if polys.get(mk) else False,
+            }
+            for mk, frac in (overlaps.get(h3_id) or {}).items()
+        ),
+        key=lambda d: -d["fraction"],
+    )
+
+
+def _hex_store_to_geojson(hex_store: Optional[dict], view_mode: str) -> dict:
+    """build the hex-data featurecollection from hex-store + view mode."""
+    if not hex_store:
+        return {"type": "FeatureCollection", "features": []}
+    features = []
+    for h3_id, info in hex_store.items():
+        props = {
+            "h3": h3_id,
+            "mukey": info.get("mukey"),
+            "muname": info.get("muname"),
+            "has_data": True,
+            "overlap": info.get("overlap") or [],
+            "retention": info.get("retention"),
+            "viability": info.get("viability"),
+            "retention_breakdown": info.get("retention_breakdown"),
+            "viability_breakdown": info.get("viability_breakdown"),
+        }
+        if view_mode == "retention":
+            color = heatmap_color(info.get("retention"))
+            props["fillColor"] = color or NO_SCORE_COLOR
+        elif view_mode == "viability":
+            color = heatmap_color(info.get("viability"))
+            props["fillColor"] = color or NO_SCORE_COLOR
+        features.append({
+            "type": "Feature",
+            "geometry": hex_to_geojson(h3_id),
+            "properties": props,
         })
     return {"type": "FeatureCollection", "features": features}
 
@@ -182,6 +254,31 @@ _form = html.Div(
             value=["on"],
             style={"marginTop": "10px", "fontSize": "13px"},
         ),
+        html.Label("View", style={"marginTop": "10px"}),
+        dcc.RadioItems(
+            id="view-mode",
+            options=[
+                {"label": " Categories", "value": "category"},
+                {"label": " Retention", "value": "retention"},
+                {"label": " Viability", "value": "viability"},
+            ],
+            value="category",
+            style={"fontSize": "13px"},
+        ),
+        html.Label("Depth band", style={"marginTop": "10px"}),
+        dcc.Dropdown(
+            id="depth-band",
+            options=[
+                {"label": "0–5 cm", "value": "0-5"},
+                {"label": "5–10 cm", "value": "5-10", "disabled": True},
+                {"label": "10–15 cm", "value": "10-15", "disabled": True},
+                {"label": "15–30 cm", "value": "15-30", "disabled": True},
+                {"label": "30+ cm", "value": "30-100", "disabled": True},
+            ],
+            value="0-5",
+            clearable=False,
+            style={"fontSize": "13px", "marginBottom": "6px"},
+        ),
         html.Button("Run analysis", id="run-button", n_clicks=0,
                     style={"marginTop": "12px", "width": "100%",
                            "padding": "8px", "background": "#4a90b8",
@@ -216,6 +313,10 @@ _map = html.Div(
                 attribution=("&copy; <a href='https://www.openstreetmap.org/"
                              "copyright'>OpenStreetMap</a>"),
             ),
+            dl.Pane(name="outline-pane",
+                     style={"zIndex": 450, "pointerEvents": "none"}),
+            dl.Pane(name="selected-pane",
+                     style={"zIndex": 460, "pointerEvents": "none"}),
             dl.GeoJSON(
                 id="hex-nodata",
                 data=_EMPTY_FC,
@@ -233,22 +334,21 @@ _map = html.Div(
             dl.GeoJSON(
                 id="hex-data",
                 data=_EMPTY_FC,
-                options={"style": {"color": DATA_STROKE, "weight": 1.0,
-                                    "fillColor": DATA_COLOR,
-                                    "fillOpacity": 0.5,
-                                    "opacity": 0.9}},
+                options={"style": HEX_DATA_STYLE_FN},
             ),
             dl.GeoJSON(
                 id="poly-outline-layer",
                 data=_EMPTY_FC,
-                options={"style": {"color": OUTLINE_COLOR, "weight": 1.0,
-                                    "fill": False, "opacity": 0.6}},
+                options={"pane": "outline-pane",
+                          "style": {"color": OUTLINE_COLOR, "weight": 2.2,
+                                     "fill": False, "opacity": 1.0}},
             ),
             dl.GeoJSON(
                 id="hex-selected",
                 data=_EMPTY_FC,
-                options={"style": {"color": SELECTED_STROKE, "weight": 3,
-                                    "fill": False, "opacity": 1.0}},
+                options={"pane": "selected-pane",
+                          "style": {"color": SELECTED_STROKE, "weight": 3,
+                                     "fill": False, "opacity": 1.0}},
             ),
             dl.LayerGroup(id="marker-layer"),
         ],
@@ -272,6 +372,7 @@ app.layout = html.Div(
     [
         dcc.Store(id="grid-store"),
         dcc.Store(id="poly-store"),
+        dcc.Store(id="hex-store"),
         html.Div(
             [_form, _map, _side_panel],
             style={"display": "flex", "height": "100vh",
@@ -286,8 +387,18 @@ def _viewport(lat: float, lon: float, radius: float) -> dict:
             "transition": "setView"}
 
 
+def _parse_depth_band(value: Optional[str]) -> tuple[float, float]:
+    """parse 'top-bot' (cm) into a (top, bot) float tuple. defaults to 0-5."""
+    if not value or "-" not in value:
+        return DEFAULT_DEPTH_BAND
+    try:
+        a, b = value.split("-", 1)
+        return (float(a), float(b))
+    except (TypeError, ValueError):
+        return DEFAULT_DEPTH_BAND
+
+
 @app.callback(
-    Output("hex-data", "data"),
     Output("hex-water", "data"),
     Output("hex-nodata", "data"),
     Output("hex-selected", "data"),
@@ -296,35 +407,39 @@ def _viewport(lat: float, lon: float, radius: float) -> dict:
     Output("status-msg", "children"),
     Output("grid-store", "data"),
     Output("poly-store", "data"),
+    Output("hex-store", "data"),
     Input("run-button", "n_clicks"),
     State("lat-input", "value"),
     State("lon-input", "value"),
     State("radius-input", "value"),
+    State("depth-band", "value"),
     prevent_initial_call=True,
 )
-def _run_analysis(n_clicks, lat, lon, radius):
+def _run_analysis(n_clicks, lat, lon, radius, depth_band_value):
     empty = _EMPTY_FC
     if lat is None or lon is None:
-        return (empty, empty, empty, empty, [], no_update,
-                "Enter both latitude and longitude.", None, empty)
+        return (empty, empty, empty, [], no_update,
+                "Enter both latitude and longitude.", None, empty, None)
     try:
         lat = float(lat); lon = float(lon); radius = float(radius or 1.0)
     except (TypeError, ValueError):
-        return (empty, empty, empty, empty, [], no_update,
-                "Coordinates must be numeric.", None, empty)
+        return (empty, empty, empty, [], no_update,
+                "Coordinates must be numeric.", None, empty, None)
     if not (-90 <= lat <= 90 and -180 <= lon <= 180):
-        return (empty, empty, empty, empty, [], no_update,
-                "Coordinates out of range.", None, empty)
+        return (empty, empty, empty, [], no_update,
+                "Coordinates out of range.", None, empty, None)
     if radius <= 0 or radius > MAX_RADIUS_MILES:
-        return (empty, empty, empty, empty, [], no_update,
+        return (empty, empty, empty, [], no_update,
                 f"Radius must be between 0.1 and {MAX_RADIUS_MILES} mi.",
-                None, empty)
+                None, empty, None)
+
+    band = _parse_depth_band(depth_band_value)
 
     try:
         result = build_grid(lon, lat, radius)
     except Exception as e:
-        return (empty, empty, empty, empty, [], no_update,
-                f"SSURGO query failed: {e}", None, empty)
+        return (empty, empty, empty, [], no_update,
+                f"SSURGO query failed: {e}", None, empty, None)
 
     polys_seen = {v.mukey: v for v in result.cells.values() if v is not None}
     if not polys_seen:
@@ -332,16 +447,39 @@ def _run_analysis(n_clicks, lat, lon, radius):
                "in the ocean, or in unmapped territory.")
         marker = [dl.Marker(position=[lat, lon],
                              children=dl.Tooltip("No soil data"))]
-        return (empty, empty, empty, empty, marker,
-                _viewport(lat, lon, radius), msg, None, empty)
+        return (empty, empty, empty, marker,
+                _viewport(lat, lon, radius), msg, None, empty, None)
 
     overlaps = result.cell_overlaps
-    data_fc = _grid_to_geojson(result.cells, overlaps, polys_seen, "data")
     water_fc = _grid_to_geojson(result.cells, overlaps, polys_seen, "water")
     nodata_fc = _grid_to_geojson(result.cells, overlaps, polys_seen, "nodata")
     poly_fc = _polygons_to_geojson(result.geometries, polys_seen)
 
-    n_data = len(data_fc["features"])
+    hex_store: dict[str, dict] = {}
+    score_cache: dict[str, tuple[Optional[dict], Optional[dict]]] = {}
+    for h3_id, poly in result.cells.items():
+        if poly is None or not poly.has_data:
+            continue
+        if _is_water_polygon(poly):
+            continue
+        mk = poly.mukey
+        if mk not in score_cache:
+            score_cache[mk] = (
+                retention_breakdown(poly, band),
+                viability_breakdown(poly, band),
+            )
+        ret_b, via_b = score_cache[mk]
+        hex_store[h3_id] = {
+            "mukey": mk,
+            "muname": poly.map_unit_name,
+            "overlap": _overlap_list_for(h3_id, overlaps, polys_seen),
+            "retention": ret_b["aggregate"] if ret_b else None,
+            "viability": via_b["aggregate"] if via_b else None,
+            "retention_breakdown": ret_b,
+            "viability_breakdown": via_b,
+        }
+
+    n_data = len(hex_store)
     n_water = len(water_fc["features"])
     n_nodata = len(nodata_fc["features"])
     marker = [dl.Marker(position=[lat, lon],
@@ -357,8 +495,18 @@ def _run_analysis(n_clicks, lat, lon, radius):
     store_payload: dict[str, Any] = {
         mukey: _polygon_payload(p) for mukey, p in polys_seen.items()
     }
-    return (data_fc, water_fc, nodata_fc, empty, marker,
-            _viewport(lat, lon, radius), status, store_payload, poly_fc)
+    return (water_fc, nodata_fc, empty, marker,
+            _viewport(lat, lon, radius), status, store_payload, poly_fc,
+            hex_store)
+
+
+@app.callback(
+    Output("hex-data", "data"),
+    Input("view-mode", "value"),
+    Input("hex-store", "data"),
+)
+def _apply_view_mode(view_mode, hex_store):
+    return _hex_store_to_geojson(hex_store, view_mode or "category")
 
 
 @app.callback(
@@ -408,7 +556,8 @@ def _render_hex_coverage(overlap: list[dict]) -> Any:
 
 
 def _render_polygon_block(payload: dict, hex_fraction: Optional[float]) -> Any:
-    """one polygon section: header, composition, horizons."""
+    """one collapsible polygon section: summary always visible, body hidden
+    until the user clicks to expand."""
     if not payload:
         return html.Div("No data available for this polygon.",
                          style={"color": "#666", "fontSize": "13px"})
@@ -417,16 +566,23 @@ def _render_polygon_block(payload: dict, hex_fraction: Optional[float]) -> Any:
                   else (f"{hex_fraction*100:.1f}% of hex"
                          if hex_fraction is not None else ""))
     header_color = "#1a7d3a" if payload.get("has_data") else "#a32"
-    items: list[Any] = [
-        html.Div(pct_label,
-                 style={"fontSize": "12px", "color": header_color,
-                        "fontWeight": 700, "marginBottom": "2px"}),
-        html.H3(payload.get("muname") or "(unnamed map unit)",
-                style={"margin": "0 0 4px 0", "fontSize": "16px"}),
+    summary = html.Summary(
+        [
+            html.Span(pct_label,
+                       style={"color": header_color, "fontWeight": 700,
+                              "fontVariantNumeric": "tabular-nums",
+                              "marginRight": "8px"}) if pct_label else "",
+            html.Span(payload.get("muname") or "(unnamed map unit)",
+                       style={"fontWeight": 600, "color": "#222"}),
+        ],
+        style={"cursor": "pointer", "padding": "4px 0",
+               "fontSize": "13px", "userSelect": "none"},
+    )
+    body: list[Any] = [
         html.Div(f"mukey {payload['mukey']} · {payload.get('survey_area') or ''} "
                  f"({payload.get('area_symbol') or ''})",
                  style={"fontSize": "12px", "color": "#666",
-                        "marginBottom": "4px"}),
+                        "marginTop": "6px"}),
         html.Div(f"Map unit total in survey area: "
                  f"{payload.get('total_acres')} acres",
                  style={"fontSize": "12px", "color": "#666"}),
@@ -441,15 +597,11 @@ def _render_polygon_block(payload: dict, hex_fraction: Optional[float]) -> Any:
                         "marginTop": "6px", "fontStyle": "italic"}),
     ]
     for c in payload.get("components", []):
-        major = " ⭐" if c.get("is_major") else ""
-        items.append(html.Div(
+        body.append(html.Div(
             [
-                html.Div(f"{c['name']} ({c.get('pct')}%){major}",
+                html.Div(f"{c['name']} ({c.get('pct')}%)",
                          style={"fontWeight": 600}),
                 html.Div(f"Drainage: {c.get('drainage_class') or '-'}",
-                         style={"fontSize": "12px", "color": "#444"}),
-                html.Div(f"Taxonomy: {c.get('taxonomic_order') or '-'} / "
-                         f"{c.get('taxonomic_suborder') or '-'}",
                          style={"fontSize": "12px", "color": "#444"}),
                 *[html.Div(
                     [
@@ -459,21 +611,82 @@ def _render_polygon_block(payload: dict, hex_fraction: Optional[float]) -> Any:
                                         "marginTop": "4px"}),
                         html.Div(
                             f"OM {h.get('om_pct') if h.get('om_pct') is not None else '-'}%, "
-                            f"pH {h.get('ph') if h.get('ph') is not None else '-'}, "
-                            f"sand {h.get('sand_pct') if h.get('sand_pct') is not None else '-'}%, "
-                            f"clay {h.get('clay_pct') if h.get('clay_pct') is not None else '-'}%",
+                            f"pH {h.get('ph') if h.get('ph') is not None else '-'}",
                             style={"fontSize": "12px", "color": "#444"}),
                     ],
                     style={"marginLeft": "12px"},
                 ) for h in c.get("horizons", [])],
             ],
-            style={"marginBottom": "8px"},
+            style={"marginBottom": "8px", "marginTop": "4px"},
         ))
-    return html.Div(
-        items,
-        style={"padding": "10px", "marginBottom": "12px",
+    return html.Details(
+        [summary, html.Div(body, style={"paddingTop": "6px"})],
+        style={"padding": "8px 10px", "marginBottom": "8px",
                "background": "#fff", "border": "1px solid #e3e3e3",
                "borderRadius": "4px"},
+    )
+
+
+def _fmt_pct(v: Optional[float]) -> str:
+    return f"{v*100:.0f}%" if v is not None else "n/a"
+
+
+def _render_score_block(title: str,
+                         aggregate: Optional[float],
+                         breakdown: Optional[dict]) -> Any:
+    """one score with its factor breakdown."""
+    color = heatmap_text_color(aggregate) or "#444"
+    rows: list[Any] = [
+        html.Div(
+            [
+                html.Span(title, style={"color": "#222",
+                                          "fontWeight": 600,
+                                          "marginRight": "6px"}),
+                html.Span(_fmt_pct(aggregate),
+                          style={"fontWeight": 700, "color": color,
+                                 "fontVariantNumeric": "tabular-nums"}),
+            ],
+            style={"fontSize": "13px"},
+        ),
+    ]
+    if breakdown and breakdown.get("factors"):
+        for f in breakdown["factors"]:
+            fscore = f.get("score")
+            fcolor = heatmap_text_color(fscore) or "#444"
+            rows.append(html.Div(
+                [
+                    html.Span("- ", style={"color": "#666"}),
+                    html.Span(f"{f.get('label')}: ",
+                              style={"color": "#222"}),
+                    html.Span(
+                        _fmt_pct(fscore),
+                        style={"color": fcolor, "fontWeight": 600,
+                               "fontVariantNumeric": "tabular-nums"},
+                    ),
+                    html.Span(f"  (weight {int(f.get('weight', 0) * 100)}%)",
+                              style={"color": "#666", "fontSize": "11px"}),
+                    html.Div(f.get("raw") or "",
+                              style={"color": "#444", "fontSize": "11px",
+                                     "marginLeft": "16px"}),
+                ],
+                style={"fontSize": "12px", "marginTop": "2px"},
+            ))
+    return html.Div(rows, style={"marginBottom": "8px"})
+
+
+def _render_scores(retention: Optional[float],
+                    viability: Optional[float],
+                    retention_breakdown_data: Optional[dict] = None,
+                    viability_breakdown_data: Optional[dict] = None) -> Any:
+    """score readout with per-factor detail."""
+    return html.Div(
+        [
+            _render_score_block("Retention",
+                                 retention, retention_breakdown_data),
+            _render_score_block("Viability",
+                                 viability, viability_breakdown_data),
+        ],
+        style={"marginBottom": "6px"},
     )
 
 
@@ -482,6 +695,10 @@ def _render_polygon_detail(
     overlap: Optional[list[dict]] = None,
     store: Optional[dict] = None,
     h3_id: Optional[str] = None,
+    retention: Optional[float] = None,
+    viability: Optional[float] = None,
+    retention_breakdown_data: Optional[dict] = None,
+    viability_breakdown_data: Optional[dict] = None,
 ) -> Any:
     """the full side panel: hex coverage list plus one polygon block per
     overlapping polygon (ordered by hex fraction desc)."""
@@ -501,6 +718,12 @@ def _render_polygon_detail(
             ))
         except Exception:
             pass
+    if (retention is not None or viability is not None
+            or retention_breakdown_data or viability_breakdown_data):
+        sections.append(_render_scores(
+            retention, viability,
+            retention_breakdown_data, viability_breakdown_data,
+        ))
     sections.append(_render_hex_coverage(overlap))
     sections.append(html.Hr())
     if not overlap:
@@ -547,6 +770,10 @@ def _on_hex_click(n_data, n_water, n_nodata,
     overlap = props.get("overlap") or []
     mukey = props.get("mukey")
     h3_id = props.get("h3")
+    retention = props.get("retention")
+    viability = props.get("viability")
+    retention_bd = props.get("retention_breakdown")
+    viability_bd = props.get("viability_breakdown")
     highlight_fc = _EMPTY_FC
     if h3_id:
         highlight_fc = {
@@ -562,7 +789,9 @@ def _on_hex_click(n_data, n_water, n_nodata,
             "Hex has no SSURGO polygon, likely outside any mapped area.",
             style={"color": "#666", "padding": "8px"}), highlight_fc)
     payload = (store or {}).get(str(mukey)) if mukey else None
-    return (_render_polygon_detail(payload, overlap, store, h3_id),
+    return (_render_polygon_detail(payload, overlap, store, h3_id,
+                                     retention, viability,
+                                     retention_bd, viability_bd),
             highlight_fc)
 
 

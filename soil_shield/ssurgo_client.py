@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-from typing import Optional
-
 import requests
 
 from config import SSURGO_ENDPOINT
@@ -66,21 +64,6 @@ _MUKEY_BBOX_SQL = (
 )
 
 
-_MUKEY_POINT_SQL = """
-SELECT DISTINCT mukey
-FROM SDA_Get_Mukey_from_intersection_with_WktWgs84(
-    'POINT({lon} {lat})'
-)
-""".strip()
-
-
-_GEOMETRY_SQL = """
-SELECT mupolygongeo.STAsText() AS wkt
-FROM mupolygon
-WHERE mukey = {mukey}
-""".strip()
-
-
 _GEOMETRY_BULK_SQL = """
 SELECT mukey, mupolygongeo.STAsText() AS wkt
 FROM mupolygon
@@ -142,31 +125,6 @@ def fetch_polygons_in_bbox(
     mukey_rows = _post_sql(sql, timeout=timeout)
     mukeys = [r["mukey"] for r in mukey_rows if r.get("mukey")]
     return _fetch_by_mukeys(mukeys, timeout=timeout)
-
-
-def fetch_polygons_at_point(
-    lon: float,
-    lat: float,
-    timeout: int = 30,
-) -> list[dict]:
-    """raw rows for the polygon containing this point."""
-    sql = _MUKEY_POINT_SQL.format(lon=lon, lat=lat)
-    mukey_rows = _post_sql(sql, timeout=timeout)
-    mukeys = [r["mukey"] for r in mukey_rows if r.get("mukey")]
-    return _fetch_by_mukeys(mukeys, timeout=timeout)
-
-
-def fetch_polygon_geometry(mukey: str, timeout: int = 30) -> Optional[str]:
-    """wkt polygon for a mukey, or none if not found.
-
-    a single mukey can have many disjoint polygon rows; this returns the
-    first one. use fetch_polygon_geometries() for spatial joins.
-    """
-    sql = _GEOMETRY_SQL.format(mukey=mukey)
-    rows = _post_sql(sql, timeout=timeout)
-    if not rows:
-        return None
-    return rows[0].get("wkt")
 
 
 def fetch_polygon_geometries(
