@@ -114,8 +114,13 @@ def build_grid(
     center_lon: float,
     center_lat: float,
     radius_miles: float,
+    depth_top: float = 0.0,
+    depth_bot: float = 5.0,
 ) -> GridResult:
     """build an h3 res-10 grid covering radius_miles around (lon, lat).
+
+    horizons are restricted to those overlapping (depth_top, depth_bot) cm
+    when ssurgo is queried.
 
     each cell is assigned a SoilPolygon by area-weighted overlap:
 
@@ -134,11 +139,16 @@ def build_grid(
         raise ValueError(
             f"radius_miles={radius_miles} exceeds MAX_RADIUS_MILES={MAX_RADIUS_MILES}"
         )
+    if depth_top < 0 or depth_bot <= depth_top:
+        raise ValueError(
+            f"invalid depth band ({depth_top}, {depth_bot}); need 0 <= top < bot"
+        )
 
     min_lon, min_lat, max_lon, max_lat = bbox_for_radius(
         center_lon, center_lat, radius_miles
     )
-    rows = fetch_polygons_in_bbox(min_lon, min_lat, max_lon, max_lat)
+    rows = fetch_polygons_in_bbox(min_lon, min_lat, max_lon, max_lat,
+                                    depth_top=depth_top, depth_bot=depth_bot)
     polys: dict[str, SoilPolygon] = parse_ssurgo_rows(rows)
     geometries = _load_geometries(list(polys.keys()))
 

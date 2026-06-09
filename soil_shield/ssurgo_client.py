@@ -49,7 +49,7 @@ FROM mapunit AS mu
 INNER JOIN legend AS la ON la.lkey = mu.lkey
 LEFT OUTER JOIN component AS c ON c.mukey = mu.mukey
 LEFT OUTER JOIN chorizon  AS h ON h.cokey = c.cokey
-                              AND h.hzdept_r < 5 AND h.hzdepb_r > 0
+                              AND h.hzdept_r < {depth_bot} AND h.hzdepb_r > {depth_top}
 WHERE mu.mukey IN ({mukey_list})
 ORDER BY mu.mukey, c.comppct_r DESC, h.hzdept_r ASC
 """.strip()
@@ -99,13 +99,19 @@ def _post_chunked(items: list[str], chunk_size: int, build_sql, timeout: int) ->
     return out
 
 
-def _fetch_by_mukeys(mukeys: list[str], timeout: int) -> list[dict]:
+def _fetch_by_mukeys(
+    mukeys: list[str],
+    timeout: int,
+    depth_top: float,
+    depth_bot: float,
+) -> list[dict]:
     if not mukeys:
         return []
     return _post_chunked(
         mukeys, _JOIN_CHUNK_SIZE,
         lambda chunk: _SQL_TEMPLATE.format(
-            mukey_list=",".join(str(m) for m in chunk)),
+            mukey_list=",".join(str(m) for m in chunk),
+            depth_top=depth_top, depth_bot=depth_bot),
         timeout,
     )
 
@@ -115,16 +121,20 @@ def fetch_polygons_in_bbox(
     min_lat: float,
     max_lon: float,
     max_lat: float,
+    depth_top: float = 0.0,
+    depth_bot: float = 5.0,
     timeout: int = 30,
 ) -> list[dict]:
-    """raw rows for every mapunit touching the bbox."""
+    """raw rows for every mapunit touching the bbox; horizons restricted to
+    those overlapping (depth_top, depth_bot)."""
     sql = _MUKEY_BBOX_SQL.format(
         minlon=min_lon, minlat=min_lat,
         maxlon=max_lon, maxlat=max_lat,
     )
     mukey_rows = _post_sql(sql, timeout=timeout)
     mukeys = [r["mukey"] for r in mukey_rows if r.get("mukey")]
-    return _fetch_by_mukeys(mukeys, timeout=timeout)
+    return _fetch_by_mukeys(mukeys, timeout=timeout,
+                              depth_top=depth_top, depth_bot=depth_bot)
 
 
 def fetch_polygon_geometries(

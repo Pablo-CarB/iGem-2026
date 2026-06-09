@@ -20,7 +20,7 @@ from scoring import (
     retention_breakdown,
     viability_breakdown,
 )
-from soil_parser import SoilPolygon
+from soil_parser import Component, Horizon, SoilPolygon
 
 DATA_COLOR = "#88c070"
 DATA_STROKE = "#3d6b2e"
@@ -265,19 +265,14 @@ _form = html.Div(
             value="category",
             style={"fontSize": "13px"},
         ),
-        html.Label("Depth band", style={"marginTop": "10px"}),
-        dcc.Dropdown(
+        html.Label("Depth band (cm)", style={"marginTop": "10px"}),
+        dcc.RangeSlider(
             id="depth-band",
-            options=[
-                {"label": "0–5 cm", "value": "0-5"},
-                {"label": "5–10 cm", "value": "5-10", "disabled": True},
-                {"label": "10–15 cm", "value": "10-15", "disabled": True},
-                {"label": "15–30 cm", "value": "15-30", "disabled": True},
-                {"label": "30+ cm", "value": "30-100", "disabled": True},
-            ],
-            value="0-5",
-            clearable=False,
-            style={"fontSize": "13px", "marginBottom": "6px"},
+            min=0, max=30, step=5,
+            value=[0, 5],
+            marks={i: str(i) for i in range(0, 31, 5)},
+            allowCross=False,
+            tooltip={"placement": "bottom", "always_visible": False},
         ),
         html.Button("Run analysis", id="run-button", n_clicks=0,
                     style={"marginTop": "12px", "width": "100%",
@@ -372,6 +367,7 @@ app.layout = html.Div(
     [
         dcc.Store(id="grid-store"),
         dcc.Store(id="poly-store"),
+        dcc.Store(id="hex-base-store"),
         dcc.Store(id="hex-store"),
         html.Div(
             [_form, _map, _side_panel],
@@ -387,15 +383,56 @@ def _viewport(lat: float, lon: float, radius: float) -> dict:
             "transition": "setView"}
 
 
-def _parse_depth_band(value: Optional[str]) -> tuple[float, float]:
-    """parse 'top-bot' (cm) into a (top, bot) float tuple. defaults to 0-5."""
-    if not value or "-" not in value:
-        return DEFAULT_DEPTH_BAND
+def _parse_depth_band(value) -> tuple[float, float]:
+    """coerce a [top, bot] list (from the range slider) into a clean
+    (top, bot) tuple. enforces 0 <= top < bot; falls back to default."""
     try:
-        a, b = value.split("-", 1)
-        return (float(a), float(b))
-    except (TypeError, ValueError):
+        top, bot = float(value[0]), float(value[1])
+    except (TypeError, ValueError, IndexError):
         return DEFAULT_DEPTH_BAND
+    if top < 0 or bot <= top:
+        return DEFAULT_DEPTH_BAND
+    return (top, bot)
+
+
+CACHE_DEPTH_TOP: float = 0.0
+CACHE_DEPTH_BOT: float = 30.0
+
+
+def _polygon_from_payload(d: dict) -> SoilPolygon:
+    """rebuild a SoilPolygon from a serialized grid-store entry."""
+    return SoilPolygon(
+        mukey=d.get("mukey") or "",
+        map_unit_name=d.get("muname"),
+        survey_area=d.get("survey_area"),
+        area_symbol=d.get("area_symbol"),
+        total_acres=d.get("total_acres"),
+        has_data=bool(d.get("has_data", False)),
+        components=[
+            Component(
+                cokey=c.get("cokey") or "",
+                name=c.get("name"),
+                pct=c.get("pct"),
+                is_major=bool(c.get("is_major", False)),
+                drainage_class=c.get("drainage_class"),
+                taxonomic_order=c.get("taxonomic_order"),
+                taxonomic_suborder=c.get("taxonomic_suborder"),
+                horizons=[
+                    Horizon(
+                        name=h.get("name"),
+                        top_cm=h.get("top_cm"),
+                        bottom_cm=h.get("bottom_cm"),
+                        om_pct=h.get("om_pct"),
+                        ph=h.get("ph"),
+                        sand_pct=h.get("sand_pct"),
+                        clay_pct=h.get("clay_pct"),
+                    )
+                    for h in (c.get("horizons") or [])
+                ],
+            )
+            for c in (d.get("components") or [])
+        ],
+    )
 
 
 @app.callback(
@@ -407,15 +444,14 @@ def _parse_depth_band(value: Optional[str]) -> tuple[float, float]:
     Output("status-msg", "children"),
     Output("grid-store", "data"),
     Output("poly-store", "data"),
-    Output("hex-store", "data"),
+    Output("hex-base-store", "data"),
     Input("run-button", "n_clicks"),
     State("lat-input", "value"),
     State("lon-input", "value"),
     State("radius-input", "value"),
-    State("depth-band", "value"),
     prevent_initial_call=True,
 )
-def _run_analysis(n_clicks, lat, lon, radius, depth_band_value):
+def _run_analysis(n_clicks, lat, lon, radius):
     empty = _EMPTY_FC
     if lat is None or lon is None:
         return (empty, empty, empty, [], no_update,
@@ -433,10 +469,10 @@ def _run_analysis(n_clicks, lat, lon, radius, depth_band_value):
                 f"Radius must be between 0.1 and {MAX_RADIUS_MILES} mi.",
                 None, empty, None)
 
-    band = _parse_depth_band(depth_band_value)
-
     try:
-        result = build_grid(lon, lat, radius)
+        result = build_grid(lon, lat, radius,
+                              depth_top=CACHE_DEPTH_TOP,
+                              depth_bot=CACHE_DEPTH_BOT)
     except Exception as e:
         return (empty, empty, empty, [], no_update,
                 f"SSURGO query failed: {e}", None, empty, None)
@@ -455,31 +491,19 @@ def _run_analysis(n_clicks, lat, lon, radius, depth_band_value):
     nodata_fc = _grid_to_geojson(result.cells, overlaps, polys_seen, "nodata")
     poly_fc = _polygons_to_geojson(result.geometries, polys_seen)
 
-    hex_store: dict[str, dict] = {}
-    score_cache: dict[str, tuple[Optional[dict], Optional[dict]]] = {}
+    hex_base: dict[str, dict] = {}
     for h3_id, poly in result.cells.items():
         if poly is None or not poly.has_data:
             continue
         if _is_water_polygon(poly):
             continue
-        mk = poly.mukey
-        if mk not in score_cache:
-            score_cache[mk] = (
-                retention_breakdown(poly, band),
-                viability_breakdown(poly, band),
-            )
-        ret_b, via_b = score_cache[mk]
-        hex_store[h3_id] = {
-            "mukey": mk,
+        hex_base[h3_id] = {
+            "mukey": poly.mukey,
             "muname": poly.map_unit_name,
             "overlap": _overlap_list_for(h3_id, overlaps, polys_seen),
-            "retention": ret_b["aggregate"] if ret_b else None,
-            "viability": via_b["aggregate"] if via_b else None,
-            "retention_breakdown": ret_b,
-            "viability_breakdown": via_b,
         }
 
-    n_data = len(hex_store)
+    n_data = len(hex_base)
     n_water = len(water_fc["features"])
     n_nodata = len(nodata_fc["features"])
     marker = [dl.Marker(position=[lat, lon],
@@ -497,7 +521,48 @@ def _run_analysis(n_clicks, lat, lon, radius, depth_band_value):
     }
     return (water_fc, nodata_fc, empty, marker,
             _viewport(lat, lon, radius), status, store_payload, poly_fc,
-            hex_store)
+            hex_base)
+
+
+@app.callback(
+    Output("hex-store", "data"),
+    Input("depth-band", "value"),
+    Input("hex-base-store", "data"),
+    State("grid-store", "data"),
+)
+def _score_hexes(depth_value, hex_base, grid_store):
+    """recompute per-hex scores at the current depth band from the cached
+    polygons. fires whenever the slider moves or a fresh analysis populates
+    hex-base-store."""
+    if not hex_base or not grid_store:
+        return None
+    band = _parse_depth_band(depth_value)
+    polys: dict[str, SoilPolygon] = {
+        mk: _polygon_from_payload(d) for mk, d in grid_store.items()
+    }
+    score_cache: dict[str, tuple[Optional[dict], Optional[dict]]] = {}
+    out: dict[str, dict] = {}
+    for h3_id, info in hex_base.items():
+        mk = info.get("mukey")
+        if not mk:
+            continue
+        if mk not in score_cache:
+            poly = polys.get(mk)
+            score_cache[mk] = (
+                retention_breakdown(poly, band) if poly else None,
+                viability_breakdown(poly, band) if poly else None,
+            )
+        ret_b, via_b = score_cache[mk]
+        out[h3_id] = {
+            "mukey": mk,
+            "muname": info.get("muname"),
+            "overlap": info.get("overlap") or [],
+            "retention": ret_b["aggregate"] if ret_b else None,
+            "viability": via_b["aggregate"] if via_b else None,
+            "retention_breakdown": ret_b,
+            "viability_breakdown": via_b,
+        }
+    return out
 
 
 @app.callback(
@@ -745,18 +810,39 @@ def _render_polygon_detail(
     Input("hex-data", "n_clicks"),
     Input("hex-water", "n_clicks"),
     Input("hex-nodata", "n_clicks"),
+    Input("hex-store", "data"),
     State("hex-data", "clickData"),
     State("hex-water", "clickData"),
     State("hex-nodata", "clickData"),
     State("grid-store", "data"),
+    State("hex-selected", "data"),
     prevent_initial_call=True,
 )
-def _on_hex_click(n_data, n_water, n_nodata,
-                   click_data, click_water, click_nodata, store):
+def _on_hex_click(n_data, n_water, n_nodata, hex_store,
+                   click_data, click_water, click_nodata,
+                   grid_store, hex_selected):
     ctx = dash.callback_context
     if not ctx.triggered:
         return no_update, no_update
     triggered = ctx.triggered[0]["prop_id"].split(".")[0]
+
+    if triggered == "hex-store":
+        sel_features = (hex_selected or {}).get("features") or []
+        if not sel_features or not hex_store:
+            return no_update, no_update
+        sel_h3 = sel_features[0].get("properties", {}).get("h3")
+        info = hex_store.get(sel_h3) if sel_h3 else None
+        if not info:
+            return no_update, no_update
+        mukey = info.get("mukey")
+        payload = (grid_store or {}).get(str(mukey)) if mukey else None
+        return (_render_polygon_detail(
+            payload, info.get("overlap"), grid_store, sel_h3,
+            info.get("retention"), info.get("viability"),
+            info.get("retention_breakdown"),
+            info.get("viability_breakdown"),
+        ), no_update)
+
     payload_click = {
         "hex-data": click_data,
         "hex-water": click_water,
@@ -788,8 +874,8 @@ def _on_hex_click(n_data, n_water, n_nodata,
         return (html.Div(
             "Hex has no SSURGO polygon, likely outside any mapped area.",
             style={"color": "#666", "padding": "8px"}), highlight_fc)
-    payload = (store or {}).get(str(mukey)) if mukey else None
-    return (_render_polygon_detail(payload, overlap, store, h3_id,
+    payload = (grid_store or {}).get(str(mukey)) if mukey else None
+    return (_render_polygon_detail(payload, overlap, grid_store, h3_id,
                                      retention, viability,
                                      retention_bd, viability_bd),
             highlight_fc)

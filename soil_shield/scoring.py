@@ -93,7 +93,6 @@ def _component_weighted(polygon: SoilPolygon, factor_fn) -> Optional[float]:
         return None
     total_w = 0.0
     total_wv = 0.0
-    n_contrib = 0
     for c in polygon.components:
         v = factor_fn(c)
         if v is None:
@@ -103,7 +102,6 @@ def _component_weighted(polygon: SoilPolygon, factor_fn) -> Optional[float]:
             continue
         total_w += w
         total_wv += w * v
-        n_contrib += 1
     if total_w <= 0:
         return None
     return total_wv / total_w
