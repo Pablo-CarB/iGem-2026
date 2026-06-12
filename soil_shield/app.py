@@ -13,6 +13,7 @@ from shapely.geometry.base import BaseGeometry
 
 from config import MAX_RADIUS_MILES
 from hex_grid import build_grid, hex_to_geojson
+from openmeteo_client import fetch_soil_temperature
 from scoring import (
     DEFAULT_DEPTH_BAND,
     heatmap_color,
@@ -355,9 +356,14 @@ _map = html.Div(
 )
 
 _side_panel = html.Div(
-    id="side-panel",
-    children=html.Div("Click a hex to see its SSURGO polygon details.",
-                      style={"color": "#666", "padding": "8px"}),
+    [
+        html.Div(id="point-info", style={"marginBottom": "12px"}),
+        html.Div(
+            id="side-panel",
+            children=html.Div("Click a hex to see its SSURGO polygon details.",
+                              style={"color": "#666", "padding": "8px"}),
+        ),
+    ],
     style={"width": "340px", "padding": "16px", "background": "#fafafa",
            "borderLeft": "1px solid #ddd", "overflowY": "auto",
            "boxSizing": "border-box"},
@@ -369,6 +375,7 @@ app.layout = html.Div(
         dcc.Store(id="poly-store"),
         dcc.Store(id="hex-base-store"),
         dcc.Store(id="hex-store"),
+        dcc.Store(id="point-info-store"),
         html.Div(
             [_form, _map, _side_panel],
             style={"display": "flex", "height": "100vh",
@@ -445,6 +452,7 @@ def _polygon_from_payload(d: dict) -> SoilPolygon:
     Output("grid-store", "data"),
     Output("poly-store", "data"),
     Output("hex-base-store", "data"),
+    Output("point-info-store", "data"),
     Input("run-button", "n_clicks"),
     State("lat-input", "value"),
     State("lon-input", "value"),
@@ -455,19 +463,19 @@ def _run_analysis(n_clicks, lat, lon, radius):
     empty = _EMPTY_FC
     if lat is None or lon is None:
         return (empty, empty, empty, [], no_update,
-                "Enter both latitude and longitude.", None, empty, None)
+                "Enter both latitude and longitude.", None, empty, None, None)
     try:
         lat = float(lat); lon = float(lon); radius = float(radius or 1.0)
     except (TypeError, ValueError):
         return (empty, empty, empty, [], no_update,
-                "Coordinates must be numeric.", None, empty, None)
+                "Coordinates must be numeric.", None, empty, None, None)
     if not (-90 <= lat <= 90 and -180 <= lon <= 180):
         return (empty, empty, empty, [], no_update,
-                "Coordinates out of range.", None, empty, None)
+                "Coordinates out of range.", None, empty, None, None)
     if radius <= 0 or radius > MAX_RADIUS_MILES:
         return (empty, empty, empty, [], no_update,
                 f"Radius must be between 0.1 and {MAX_RADIUS_MILES} mi.",
-                None, empty, None)
+                None, empty, None, None)
 
     try:
         result = build_grid(lon, lat, radius,
@@ -475,7 +483,13 @@ def _run_analysis(n_clicks, lat, lon, radius):
                               depth_bot=CACHE_DEPTH_BOT)
     except Exception as e:
         return (empty, empty, empty, [], no_update,
-                f"SSURGO query failed: {e}", None, empty, None)
+                f"SSURGO query failed: {e}", None, empty, None, None)
+
+    point_info: dict[str, Any] = {"lat": lat, "lon": lon}
+    try:
+        point_info["soil_temperature"] = fetch_soil_temperature(lat, lon)
+    except Exception:
+        point_info["soil_temperature"] = None
 
     polys_seen = {v.mukey: v for v in result.cells.values() if v is not None}
     if not polys_seen:
@@ -484,7 +498,8 @@ def _run_analysis(n_clicks, lat, lon, radius):
         marker = [dl.Marker(position=[lat, lon],
                              children=dl.Tooltip("No soil data"))]
         return (empty, empty, empty, marker,
-                _viewport(lat, lon, radius), msg, None, empty, None)
+                _viewport(lat, lon, radius), msg, None, empty, None,
+                point_info)
 
     overlaps = result.cell_overlaps
     water_fc = _grid_to_geojson(result.cells, overlaps, polys_seen, "water")
@@ -521,7 +536,7 @@ def _run_analysis(n_clicks, lat, lon, radius):
     }
     return (water_fc, nodata_fc, empty, marker,
             _viewport(lat, lon, radius), status, store_payload, poly_fc,
-            hex_base)
+            hex_base, point_info)
 
 
 @app.callback(
@@ -583,6 +598,67 @@ def _toggle_outlines(show_values, poly_fc):
     if not show_values or "on" not in show_values:
         return _EMPTY_FC
     return poly_fc or _EMPTY_FC
+
+
+_SOIL_TEMP_DEPTH_LABELS: dict[str, str] = {
+    "soil_temperature_0cm": "0 cm",
+    "soil_temperature_6cm": "6 cm",
+    "soil_temperature_18cm": "18 cm",
+    "soil_temperature_54cm": "54 cm",
+}
+
+
+def _render_point_info(data: Optional[dict]) -> Any:
+    """top of the side panel: data tied to the query center, not any one
+    hex (soil temperature for now, more open-meteo variables later)."""
+    if not data:
+        return None
+    sections: list[Any] = [
+        html.H4("At this location",
+                style={"margin": "0 0 4px 0"}),
+        html.Div(
+            f"{data.get('lat'):.4f}, {data.get('lon'):.4f}",
+            style={"fontSize": "12px", "color": "#666",
+                   "marginBottom": "6px",
+                   "fontVariantNumeric": "tabular-nums"},
+        ),
+    ]
+    soil_t = data.get("soil_temperature")
+    if soil_t is None:
+        sections.append(html.Div(
+            "Soil temperature: open-meteo unavailable",
+            style={"fontSize": "12px", "color": "#888"}))
+    elif soil_t:
+        sections.append(html.Div("Soil temperature",
+                                   style={"fontSize": "12px",
+                                          "color": "#444",
+                                          "fontWeight": 600}))
+        for key, label in _SOIL_TEMP_DEPTH_LABELS.items():
+            v = soil_t.get(key)
+            sections.append(html.Div(
+                [
+                    html.Span(f"{label}: ",
+                              style={"color": "#666"}),
+                    html.Span(f"{v:.1f}°C" if v is not None else "n/a",
+                              style={"color": "#222", "fontWeight": 500,
+                                     "fontVariantNumeric": "tabular-nums"}),
+                ],
+                style={"fontSize": "12px", "marginLeft": "8px"},
+            ))
+    return html.Div(
+        sections,
+        style={"padding": "8px 10px",
+               "background": "#fff", "border": "1px solid #e3e3e3",
+               "borderRadius": "4px"},
+    )
+
+
+@app.callback(
+    Output("point-info", "children"),
+    Input("point-info-store", "data"),
+)
+def _populate_point_info(data):
+    return _render_point_info(data)
 
 
 def _render_hex_coverage(overlap: list[dict]) -> Any:
