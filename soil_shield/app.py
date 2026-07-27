@@ -13,7 +13,12 @@ from shapely.geometry.base import BaseGeometry
 
 from config import MAX_RADIUS_MILES
 from hex_grid import build_grid, hex_to_geojson
-from openmeteo_client import fetch_soil_temperature
+from openmeteo_client import (
+    WEATHER_CODE_LABELS,
+    fetch_current_weather,
+    fetch_recent_history,
+    fetch_soil_temperature,
+)
 from scoring import (
     DEFAULT_DEPTH_BAND,
     heatmap_color,
@@ -238,6 +243,9 @@ _form = html.Div(
         html.Div("",
                  style={"color": "#666", "marginBottom": "16px",
                         "fontSize": "13px"}),
+        html.Div("Click the map to set a location, or type coordinates:",
+                 style={"fontSize": "12px", "color": "#888",
+                        "marginBottom": "6px"}),
         html.Label("Latitude (°N)"),
         dcc.Input(id="lat-input", type="number", placeholder="e.g. 42.3197",
                   step=0.0001, value=42.3197, style={"width": "100%"}),
@@ -301,6 +309,7 @@ _form = html.Div(
 _EMPTY_FC = {"type": "FeatureCollection", "features": []}
 
 _map = html.Div(
+    [
     dl.Map(
         id="leaflet-map",
         children=[
@@ -352,7 +361,16 @@ _map = html.Div(
         zoom=4,
         style={"height": "100%", "width": "100%"},
     ),
-    style={"flex": "1 1 auto", "minWidth": 0},
+    html.Div(
+        id="map-weather-badge",
+        style={"position": "absolute", "top": "10px", "right": "10px",
+               "zIndex": 1000, "background": "rgba(255,255,255,0.95)",
+               "border": "1px solid #ccc", "borderRadius": "6px",
+               "padding": "8px 10px", "boxShadow": "0 1px 4px rgba(0,0,0,0.2)",
+               "pointerEvents": "none", "display": "none"},
+    ),
+    ],
+    style={"flex": "1 1 auto", "minWidth": 0, "position": "relative"},
 )
 
 _side_panel = html.Div(
@@ -443,11 +461,45 @@ def _polygon_from_payload(d: dict) -> SoilPolygon:
 
 
 @app.callback(
+    Output("lat-input", "value"),
+    Output("lon-input", "value"),
+    Output("marker-layer", "children", allow_duplicate=True),
+    Output("leaflet-map", "viewport", allow_duplicate=True),
+    Input("leaflet-map", "clickData"),
+    State("radius-input", "value"),
+    prevent_initial_call=True,
+)
+def _on_map_click(click_data, radius):
+    """clicking the map sets lat/lon and drops a preview marker + recenters,
+    so the click is visibly confirmed before 'Run analysis' is pressed."""
+    if not click_data or "latlng" not in click_data:
+        return no_update, no_update, no_update, no_update
+    latlng = click_data["latlng"]
+    # leaflet's click event gives a LatLng object ({lat, lng}), not a
+    # [lat, lon] pair, despite what dash-leaflet's generated type stubs
+    # suggest ("typing is indicative") -- handle both shapes defensively.
+    if isinstance(latlng, dict):
+        lat, lon = latlng.get("lat"), latlng.get("lng")
+    else:
+        lat, lon = latlng[0], latlng[1]
+    if lat is None or lon is None:
+        return no_update, no_update, no_update, no_update
+    lat, lon = round(float(lat), 5), round(float(lon), 5)
+    try:
+        radius = float(radius or 1.0)
+    except (TypeError, ValueError):
+        radius = 1.0
+    marker = [dl.Marker(position=[lat, lon],
+                         children=dl.Tooltip("Picked — click Run analysis"))]
+    return lat, lon, marker, _viewport(lat, lon, radius)
+
+
+@app.callback(
     Output("hex-water", "data"),
     Output("hex-nodata", "data"),
     Output("hex-selected", "data"),
-    Output("marker-layer", "children"),
-    Output("leaflet-map", "viewport"),
+    Output("marker-layer", "children", allow_duplicate=True),
+    Output("leaflet-map", "viewport", allow_duplicate=True),
     Output("status-msg", "children"),
     Output("grid-store", "data"),
     Output("poly-store", "data"),
@@ -490,13 +542,27 @@ def _run_analysis(n_clicks, lat, lon, radius):
         point_info["soil_temperature"] = fetch_soil_temperature(lat, lon)
     except Exception:
         point_info["soil_temperature"] = None
+    try:
+        point_info["current_weather"] = fetch_current_weather(lat, lon)
+    except Exception:
+        point_info["current_weather"] = None
+    try:
+        point_info["recent_history"] = fetch_recent_history(lat, lon,
+                                                              past_days=14)
+    except Exception:
+        point_info["recent_history"] = None
+
+    weather_line = _marker_weather_summary(point_info.get("current_weather"))
 
     polys_seen = {v.mukey: v for v in result.cells.values() if v is not None}
     if not polys_seen:
         msg = ("No SSURGO polygons here, probably outside the continental US, "
                "in the ocean, or in unmapped territory.")
+        tooltip_text = "No soil data"
+        if weather_line:
+            tooltip_text += f" — {weather_line}"
         marker = [dl.Marker(position=[lat, lon],
-                             children=dl.Tooltip("No soil data"))]
+                             children=dl.Tooltip(tooltip_text))]
         return (empty, empty, empty, marker,
                 _viewport(lat, lon, radius), msg, None, empty, None,
                 point_info)
@@ -521,8 +587,11 @@ def _run_analysis(n_clicks, lat, lon, radius):
     n_data = len(hex_base)
     n_water = len(water_fc["features"])
     n_nodata = len(nodata_fc["features"])
+    tooltip_text = f"Center ({lat:.4f}, {lon:.4f})"
+    if weather_line:
+        tooltip_text += f" — {weather_line}"
     marker = [dl.Marker(position=[lat, lon],
-                         children=dl.Tooltip(f"Center ({lat:.4f}, {lon:.4f})"))]
+                         children=dl.Tooltip(tooltip_text))]
 
     parts = [f"{n_data} hexes with soil data"]
     if n_water:
@@ -607,10 +676,128 @@ _SOIL_TEMP_DEPTH_LABELS: dict[str, str] = {
     "soil_temperature_54cm": "54 cm",
 }
 
+_SOIL_MOISTURE_DEPTH_LABELS: dict[str, str] = {
+    "soil_moisture_0_to_1cm": "0-1 cm",
+    "soil_moisture_1_to_3cm": "1-3 cm",
+    "soil_moisture_3_to_9cm": "3-9 cm",
+    "soil_moisture_9_to_27cm": "9-27 cm",
+    "soil_moisture_27_to_81cm": "27-81 cm",
+}
+
+
+def _marker_weather_summary(cw: Optional[dict]) -> str:
+    """one-line 'condition, temp, humidity' summary for the map marker
+    tooltip; empty string if unavailable."""
+    if not cw:
+        return ""
+    code = cw.get("weather_code")
+    condition = WEATHER_CODE_LABELS.get(int(code)) if code is not None \
+        else None
+    temp = cw.get("temperature_2m")
+    rh = cw.get("relative_humidity_2m")
+    bits = [b for b in (
+        condition,
+        f"{temp:.1f}°C" if temp is not None else None,
+        f"{rh:.0f}% RH" if rh is not None else None,
+    ) if b]
+    return " · ".join(bits)
+
+
+def _kv_row(label: str, value: str) -> Any:
+    return html.Div(
+        [
+            html.Span(f"{label}: ", style={"color": "#666"}),
+            html.Span(value, style={"color": "#222", "fontWeight": 500,
+                                     "fontVariantNumeric": "tabular-nums"}),
+        ],
+        style={"fontSize": "12px", "marginLeft": "8px"},
+    )
+
+
+def _section_header(label: str) -> Any:
+    return html.Div(label, style={"fontSize": "12px", "color": "#444",
+                                   "fontWeight": 600, "marginTop": "6px"})
+
+
+def _render_current_weather(cw: Optional[dict]) -> list[Any]:
+    if cw is None:
+        return [html.Div("Current weather: open-meteo unavailable",
+                          style={"fontSize": "12px", "color": "#888"})]
+    if not cw:
+        return []
+    rows = [_section_header("Current weather")]
+    code = cw.get("weather_code")
+    condition = WEATHER_CODE_LABELS.get(int(code)) if code is not None \
+        else None
+    rows.append(_kv_row("Condition", condition or "n/a"))
+    temp = cw.get("temperature_2m")
+    rows.append(_kv_row("Temperature",
+                         f"{temp:.1f}°C" if temp is not None else "n/a"))
+    rh = cw.get("relative_humidity_2m")
+    rows.append(_kv_row("Humidity", f"{rh:.0f}%" if rh is not None
+                         else "n/a"))
+    precip = cw.get("precipitation")
+    rows.append(_kv_row("Precipitation", f"{precip:.1f} mm"
+                         if precip is not None else "n/a"))
+    wind_speed = cw.get("wind_speed_10m")
+    wind_dir = cw.get("wind_direction_10m")
+    if wind_speed is not None:
+        wind_str = f"{wind_speed:.1f} km/h"
+        if wind_dir is not None:
+            wind_str += f" @ {wind_dir:.0f}°"
+    else:
+        wind_str = "n/a"
+    rows.append(_kv_row("Wind", wind_str))
+    cloud = cw.get("cloud_cover")
+    rows.append(_kv_row("Cloud cover", f"{cloud:.0f}%" if cloud is not None
+                         else "n/a"))
+    moisture_rows = [
+        (label, cw.get(key)) for key, label in
+        _SOIL_MOISTURE_DEPTH_LABELS.items()
+    ]
+    if any(v is not None for _, v in moisture_rows):
+        rows.append(_section_header("Soil moisture (m³/m³)"))
+        for label, v in moisture_rows:
+            rows.append(_kv_row(label, f"{v:.3f}" if v is not None
+                                 else "n/a"))
+    return rows
+
+
+def _render_recent_history(history: Optional[dict]) -> list[Any]:
+    if history is None:
+        return [html.Div("Recent history: open-meteo unavailable",
+                          style={"fontSize": "12px", "color": "#888"})]
+    if not history or not history.get("time"):
+        return []
+    n_days = len(history["time"])
+    precip = [v for v in history.get("precipitation_sum") or []
+              if v is not None]
+    et0 = [v for v in history.get("et0_fao_evapotranspiration") or []
+           if v is not None]
+    tmax = [v for v in history.get("temperature_2m_max") or []
+            if v is not None]
+    tmin = [v for v in history.get("temperature_2m_min") or []
+            if v is not None]
+    tmean = [v for v in history.get("temperature_2m_mean") or []
+             if v is not None]
+    rows = [_section_header(f"Last {n_days} days")]
+    rows.append(_kv_row("Total precipitation",
+                         f"{sum(precip):.1f} mm" if precip else "n/a"))
+    rows.append(_kv_row("Total ET₀",
+                         f"{sum(et0):.1f} mm" if et0 else "n/a"))
+    if tmin and tmax:
+        rows.append(_kv_row("Temp range",
+                             f"{min(tmin):.1f}–{max(tmax):.1f}°C"))
+    if tmean:
+        rows.append(_kv_row("Mean temp",
+                             f"{sum(tmean) / len(tmean):.1f}°C"))
+    return rows
+
 
 def _render_point_info(data: Optional[dict]) -> Any:
     """top of the side panel: data tied to the query center, not any one
-    hex (soil temperature for now, more open-meteo variables later)."""
+    hex (soil temperature, current weather, and recent daily history from
+    open-meteo)."""
     if not data:
         return None
     sections: list[Any] = [
@@ -635,16 +822,10 @@ def _render_point_info(data: Optional[dict]) -> Any:
                                           "fontWeight": 600}))
         for key, label in _SOIL_TEMP_DEPTH_LABELS.items():
             v = soil_t.get(key)
-            sections.append(html.Div(
-                [
-                    html.Span(f"{label}: ",
-                              style={"color": "#666"}),
-                    html.Span(f"{v:.1f}°C" if v is not None else "n/a",
-                              style={"color": "#222", "fontWeight": 500,
-                                     "fontVariantNumeric": "tabular-nums"}),
-                ],
-                style={"fontSize": "12px", "marginLeft": "8px"},
-            ))
+            sections.append(_kv_row(
+                label, f"{v:.1f}°C" if v is not None else "n/a"))
+    sections.extend(_render_current_weather(data.get("current_weather")))
+    sections.extend(_render_recent_history(data.get("recent_history")))
     return html.Div(
         sections,
         style={"padding": "8px 10px",
@@ -659,6 +840,52 @@ def _render_point_info(data: Optional[dict]) -> Any:
 )
 def _populate_point_info(data):
     return _render_point_info(data)
+
+
+_MAP_BADGE_BASE_STYLE: dict[str, Any] = {
+    "position": "absolute", "top": "10px", "right": "10px",
+    "zIndex": 1000, "background": "rgba(255,255,255,0.95)",
+    "border": "1px solid #ccc", "borderRadius": "6px",
+    "padding": "8px 10px", "boxShadow": "0 1px 4px rgba(0,0,0,0.2)",
+    "pointerEvents": "none", "fontSize": "12px",
+}
+
+
+def _render_map_weather_badge(data: Optional[dict]) -> tuple[Any, dict]:
+    """compact always-visible weather readout overlaid on the map itself
+    (as opposed to the hover tooltip / side panel), so current conditions
+    are an actual visual, not something you have to go looking for."""
+    hidden_style = {**_MAP_BADGE_BASE_STYLE, "display": "none"}
+    if not data:
+        return None, hidden_style
+    cw = data.get("current_weather")
+    if not cw:
+        return None, hidden_style
+    code = cw.get("weather_code")
+    condition = WEATHER_CODE_LABELS.get(int(code)) if code is not None \
+        else None
+    temp = cw.get("temperature_2m")
+    rh = cw.get("relative_humidity_2m")
+    children = html.Div([
+        html.Div(condition or "Current weather",
+                 style={"fontWeight": 600, "color": "#222"}),
+        html.Div(
+            f"{temp:.1f}°C" if temp is not None else "n/a",
+            style={"fontSize": "18px", "fontWeight": 700, "color": "#222"},
+        ),
+        html.Div(f"Humidity {rh:.0f}%" if rh is not None else "",
+                 style={"color": "#666"}),
+    ])
+    return children, {**_MAP_BADGE_BASE_STYLE, "display": "block"}
+
+
+@app.callback(
+    Output("map-weather-badge", "children"),
+    Output("map-weather-badge", "style"),
+    Input("point-info-store", "data"),
+)
+def _populate_map_weather_badge(data):
+    return _render_map_weather_badge(data)
 
 
 def _render_hex_coverage(overlap: list[dict]) -> Any:
